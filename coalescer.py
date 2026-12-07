@@ -10,15 +10,25 @@ consumes one of the shared capacity slots.
 Verified reads may stitch a broken first response from the currently accepted
 backup origin, reusing an overlapping same-manifest new read's first full
 response or issuing at most one precise single-range suffix GET.
+
+``OriginSlots`` shares a fixed number of origin-work slots between independent
+gateway processes through a caller-provided directory.  Slots are process-held
+POSIX record locks: the kernel drops a dead process's slots immediately, and a
+forked child does not inherit them.
 """
 from __future__ import annotations
 
+import errno
+import fcntl
+import os
+import stat
+import tempfile
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from hashlib import sha256
 from http.client import HTTPConnection, HTTPException
 from re import fullmatch
-from threading import Event, RLock
+from threading import Event, Lock, RLock
 from time import monotonic
 from urllib.parse import urlsplit
 
@@ -87,7 +97,7 @@ class _Work:
     """One coalesced unit of work occupying a capacity slot."""
 
     __slots__ = ('key', 'future', 'origin', 'accepted_at', 'started_at',
-                 'ended_at', 'first', 'first_done')
+                 'ended_at', 'first', 'first_done', 'lease')
 
     def __init__(self, key, future, origin):
         self.key = key
@@ -100,6 +110,9 @@ class _Work:
         # Set once the work's initial full GET has settled (returned or broke),
         # before any continuation/refetch of that same work runs.
         self.first_done = Event()
+        # Group slot held for the entire life of this work, including any
+        # verified continuation GETs.
+        self.lease = None
 
 
 def _valid_path(path):
@@ -145,12 +158,210 @@ def _etag_matches_manifest(etag, digest):
     return etag.strip() == '"' + digest + '"'
 
 
+# ---------------------------------------------------------------- origin slots
+#
+# Shared slots are POSIX record locks (``fcntl.lockf``) held on per-slot files.
+# Record locks are owned by the process, not by the descriptor: the kernel
+# releases them when that process exits (including SIGKILL), and a forked child
+# inherits the descriptor but not the lock.  That is exactly the lifecycle the
+# gateway needs, and it is why ``flock`` is unsuitable (a flock reference
+# survives the forking process in the child).
+#
+# Within a single process record locks do not conflict with each other, so a
+# module-level map serialises acquisitions between independent instances of
+# this component in the same process.  It is keyed by the canonical slot file
+# path, which also lets us decide a slot is taken before opening it -- opening
+# and closing a *second* descriptor to a file would drop this process's lock on
+# that file.
+
+_SLOT_LIMIT_FILE = 'origin-slots.limit'
+_SLOT_FILE = 'origin-slots-%d.slot'
+_SLOT_LIMIT_MAX = 64
+
+_slot_lock = Lock()
+_held_slots = {}  # canonical slot file path -> descriptor holding the lock
+
+
+def _slots_before_fork():
+    _slot_lock.acquire()
+
+
+def _slots_after_fork_parent():
+    _slot_lock.release()
+
+
+def _slots_after_fork_child():
+    """A child owns no record locks, so start from an empty in-process view."""
+    global _slot_lock
+    _held_slots.clear()
+    _slot_lock = Lock()
+
+
+if hasattr(os, 'register_at_fork'):
+    # Hold the map lock across the fork so another thread cannot mutate the
+    # map mid-fork; the child then starts with a fresh, empty view.  These
+    # functions resolve ``_slot_lock`` by name so they track a lock that a
+    # previous fork replaced in this process.
+    os.register_at_fork(
+        before=_slots_before_fork,
+        after_in_parent=_slots_after_fork_parent,
+        after_in_child=_slots_after_fork_child)
+
+
+def _validate_slot_limit(limit):
+    if type(limit) is not int or not 1 <= limit <= _SLOT_LIMIT_MAX:
+        raise ValueError('slot limit must be an integer in [1, 64]')
+
+
+def _validate_slot_directory(directory):
+    try:
+        raw = os.fspath(directory)
+    except TypeError as error:
+        raise ValueError(
+            'directory must be an existing local directory') from error
+    if not isinstance(raw, (str, bytes)):
+        raise ValueError('directory must be an existing local directory')
+    path = os.path.realpath(os.fsdecode(raw))
+    try:
+        info = os.stat(path)
+    except OSError as error:
+        raise ValueError(
+            'directory must be an existing local directory') from error
+    if not stat.S_ISDIR(info.st_mode):
+        raise ValueError('directory must be an existing local directory')
+    return path
+
+
+def _read_slot_limit(path):
+    with open(path, 'rb') as stream:
+        raw = stream.read(_SLOT_LIMIT_MAX + 1)
+    try:
+        text = raw.decode('ascii')
+    except UnicodeDecodeError as error:
+        raise ValueError('invalid slot limit file') from error
+    text = text.strip()
+    # Only ASCII digits survive the decode; reject signs, spaces and the empty
+    # string before interpreting the value.
+    if not text or not text.isdigit():
+        raise ValueError('invalid slot limit file')
+    value = int(text)
+    if not 1 <= value <= _SLOT_LIMIT_MAX:
+        raise ValueError('invalid slot limit file')
+    return value
+
+
+def _establish_slot_limit(directory, limit):
+    """Return the group limit, creating it on first use.
+
+    The limit file is published with a fully written temporary file linked into
+    place, so a concurrent first opener always observes a complete value rather
+    than a partial write.
+    """
+    path = os.path.join(directory, _SLOT_LIMIT_FILE)
+    try:
+        established = _read_slot_limit(path)
+    except FileNotFoundError:
+        established = None
+    if established is None:
+        fd, temporary = tempfile.mkstemp(
+            prefix='.origin-slots-', dir=directory)
+        try:
+            with os.fdopen(fd, 'wb') as stream:
+                stream.write(b'%d\n' % limit)
+                stream.flush()
+                os.fsync(stream.fileno())
+            try:
+                os.link(temporary, path)
+            except FileExistsError:
+                pass
+        finally:
+            try:
+                os.unlink(temporary)
+            except FileNotFoundError:
+                pass
+        established = _read_slot_limit(path)
+    if established != limit:
+        raise ValueError(
+            'slot limit %d conflicts with established limit %d'
+            % (limit, established))
+    return established
+
+
+class _SlotLease:
+    """One occupied group slot, released exactly once."""
+
+    __slots__ = ('_path', '_fd')
+
+    def __init__(self, path, fd):
+        self._path = path
+        self._fd = fd
+
+    def release(self):
+        with _slot_lock:
+            fd = self._fd
+            if fd is None:
+                return
+            self._fd = None
+            if _held_slots.get(self._path) == fd:
+                del _held_slots[self._path]
+            try:
+                fcntl.lockf(fd, fcntl.LOCK_UN, 0, 0, os.SEEK_SET)
+            finally:
+                os.close(fd)
+
+
+class OriginSlots:
+    """A fixed pool of origin-work slots shared through a local directory.
+
+    The directory identifies the group.  The first construction establishes the
+    limit; later constructions (in any process) must use the same value.
+    """
+
+    def __init__(self, directory, limit):
+        _validate_slot_limit(limit)
+        self._directory = _validate_slot_directory(directory)
+        self._limit = _establish_slot_limit(self._directory, limit)
+        self._paths = [
+            os.path.join(self._directory, _SLOT_FILE % index)
+            for index in range(limit)
+        ]
+
+    @property
+    def limit(self):
+        return self._limit
+
+    def _try_acquire(self):
+        """Return a lease on a free slot, or ``None`` when the group is full."""
+        with _slot_lock:
+            for path in self._paths:
+                if path in _held_slots:
+                    # Occupied by another in-process instance.
+                    continue
+                fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+                try:
+                    fcntl.lockf(
+                        fd, fcntl.LOCK_EX | fcntl.LOCK_NB,
+                        0, 0, os.SEEK_SET)
+                except OSError as error:
+                    os.close(fd)
+                    if error.errno in (errno.EACCES, errno.EAGAIN):
+                        # Held by another process.
+                        continue
+                    raise
+                _held_slots[path] = fd
+                return _SlotLease(path, fd)
+            return None
+
+
 class Coalescer:
-    def __init__(self, origin, *, capacity=4):
+    def __init__(self, origin, *, capacity=4, slots=None):
         if type(capacity) is not int or capacity < 1:
             raise ValueError('capacity must be positive')
+        if slots is not None and not isinstance(slots, OriginSlots):
+            raise ValueError('slots must be an OriginSlots instance')
         self._origin = origin
         self._capacity = capacity
+        self._slots = slots
         self._lock = RLock()
         self._pending = {}
         # Verified works kept per manifest key so a later generation's
@@ -177,13 +388,16 @@ class Coalescer:
                 return Observation(current.future)
             if len(self._pending) >= self._capacity:
                 raise Busy('all origin slots are occupied')
+            lease = self._acquire_group_slot()
             result = Future()
             work = _Work(key, result, self._origin)
+            work.lease = lease
             self._pending[key] = work
             try:
                 self._pool.submit(self._deliver_normal, work)
             except BaseException:
                 self._pending.pop(key, None)
+                self._release_lease(lease)
                 raise
             return Observation(result)
 
@@ -205,14 +419,17 @@ class Coalescer:
                 return Observation(current.future)
             if len(self._pending) >= self._capacity:
                 raise Busy('all origin slots are occupied')
+            lease = self._acquire_group_slot()
             result = Future()
             work = _Work(key, result, self._origin)
+            work.lease = lease
             self._pending[key] = work
             self._verified_history.setdefault(key, []).append(work)
             try:
                 self._pool.submit(self._deliver_verified, work)
             except BaseException:
                 self._pending.pop(key, None)
+                self._release_lease(lease)
                 raise
             return Observation(result)
 
@@ -231,10 +448,12 @@ class Coalescer:
                 raise RuntimeError('coalescer is closed')
             if len(self._pending) >= self._capacity:
                 raise Busy('all origin slots are occupied')
+            lease = self._acquire_group_slot()
             self._probe_seq += 1
             key = ('probe', self._probe_seq)
             result = Future()
             work = _Work(key, result, addr)
+            work.lease = lease
             self._pending[key] = work
             try:
                 self._pool.submit(
@@ -242,8 +461,23 @@ class Coalescer:
                     probe_size, probe_sha256)
             except BaseException:
                 self._pending.pop(key, None)
+                self._release_lease(lease)
                 raise
         return result.result()
+
+    def _acquire_group_slot(self):
+        """Reserve one shared group slot or raise ``Busy`` immediately."""
+        if self._slots is None:
+            return None
+        lease = self._slots._try_acquire()
+        if lease is None:
+            raise Busy('all shared origin slots are occupied')
+        return lease
+
+    @staticmethod
+    def _release_lease(lease):
+        if lease is not None:
+            lease.release()
 
     def close(self):
         """Reject new entries and wait for every accepted unit of work."""
@@ -257,10 +491,16 @@ class Coalescer:
         with self._lock:
             self._pending.pop(work.key, None)
             work.ended_at = monotonic()
-            if error is not None:
-                work.future.set_exception(error)
-            else:
-                work.future.set_result(reply)
+            lease = work.lease
+            work.lease = None
+        # Release before publishing the result: by the time an observer can
+        # read the outcome, the slot is already available to new work.
+        if lease is not None:
+            lease.release()
+        if error is not None:
+            work.future.set_exception(error)
+        else:
+            work.future.set_result(reply)
 
     # ------------------------------------------------------------ normal read
 
@@ -316,6 +556,8 @@ class Coalescer:
             matched = False
         with self._lock:
             self._pending.pop(work.key, None)
+            lease = work.lease
+            work.lease = None
             if matched and not self._closed:
                 self._generation += 1
                 self._origin = addr
@@ -325,7 +567,11 @@ class Coalescer:
                 # Failed content, failed transport, or close() won the race
                 # before the generation flip: keep the existing routing.
                 outcome = False
-            work.future.set_result(outcome)
+        # Return the probe's slot before its verdict becomes readable, so a
+        # caller that has the result already finds the slot free again.
+        if lease is not None:
+            lease.release()
+        work.future.set_result(outcome)
 
     # ----------------------------------------------------------- verified read
 
